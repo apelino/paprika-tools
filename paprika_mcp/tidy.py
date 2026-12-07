@@ -614,15 +614,29 @@ def make_client():
                          token_cache_path=token_cache_path())
 
 
+def _paths(args) -> dict[str, Path]:
+    """File locations: defaults in the audit directory, each overridable."""
+    audit = Path(args.audit_dir)
+    pick = lambda name, default: Path(getattr(args, name, None) or audit / default)  # noqa: E731
+    return {"approvals": pick("approvals_file", "approvals.csv"), "log": pick("log_file", "tidy-log.jsonl"),
+            "rollback": pick("rollback_file", "rollback.jsonl"), "preview": pick("preview_file", "tidy-preview.md")}
+
+
+def _tier_filter(args, fixes: list[Fix]) -> list[Fix]:
+    tiers = getattr(args, "tiers", None)
+    return [f for f in fixes if f.tier in tiers] if tiers else fixes
+
+
 def cmd_apply(args, client=None) -> int:
     audit = Path(args.audit_dir)
-    log_path, rollback_path = audit / "tidy-log.jsonl", audit / "rollback.jsonl"
+    paths = _paths(args)
+    log_path, rollback_path = paths["log"], paths["rollback"]
     run_id = str(uuid.uuid4())
     snapshot = load_snapshot(args.snapshot)
     snap_by_uid = {r["uid"]: r for r in snapshot}
-    proposals = build_proposals(snapshot, load_issues(audit / "issues.csv"))["fixes"]
+    proposals = _tier_filter(args, build_proposals(snapshot, load_issues(audit / "issues.csv"))["fixes"])
     try:
-        chosen = approved_fixes(read_approvals(audit / "approvals.csv"), proposals)
+        chosen = approved_fixes(read_approvals(paths["approvals"]), proposals)
     except Refused as exc:
         log(log_path, {"run_id": run_id, "action": "apply_refused", "reason": str(exc)})
         print(f"REFUSED: {exc}")
@@ -705,8 +719,8 @@ def _applied_before(log_path: Path) -> dict[str, set[str]]:
 
 
 def cmd_rollback(args, client=None) -> int:
-    audit = Path(args.audit_dir)
-    log_path, rollback_path = audit / "tidy-log.jsonl", audit / "rollback.jsonl"
+    paths = _paths(args)
+    log_path, rollback_path = paths["log"], paths["rollback"]
     run_id = str(uuid.uuid4())
     if not rollback_path.exists():
         print("Nothing to roll back: no rollback.jsonl")
@@ -774,13 +788,16 @@ def cmd_rollback(args, client=None) -> int:
 def cmd_dry_run(args) -> int:
     audit = Path(args.audit_dir)
     snapshot = load_snapshot(args.snapshot)
+    paths = _paths(args)
     issues = load_issues(audit / "issues.csv")
     result = build_proposals(snapshot, issues)
-    approvals = write_approvals(audit / "approvals.csv", result["fixes"])
-    preview = audit / "tidy-preview.md"
+    result["fixes"] = _tier_filter(args, result["fixes"])
+    approvals = write_approvals(paths["approvals"], result["fixes"])
+    preview = paths["preview"]
     preview.write_text(render_preview(snapshot, issues, result, approvals), encoding="utf-8")
     counts = Counter((f.tier, f.fix_type) for f in result["fixes"])
-    log(audit / "tidy-log.jsonl", {"action": "dry_run", "recipes": len(snapshot),
+    log(paths["log"], {"action": "dry_run", "recipes": len(snapshot), "snapshot": str(args.snapshot),
+                       "tiers": getattr(args, "tiers", None) or [1, 2],
                                    "fixes": len(result["fixes"]),
                                    "by_type": {f"{t}:{k}": v for (t, k), v in sorted(counts.items())},
                                    "approvals_file": str(approvals), "preview": str(preview)})
@@ -965,6 +982,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--delay", type=float, default=0, help="with --apply: seconds to wait between writes")
     p.add_argument("--uid", help="with --rollback: only this recipe")
     p.add_argument("--audit-dir", default=str(AUDIT_DIR))
+    p.add_argument("--approvals-file", help="default: <audit-dir>/approvals.csv")
+    p.add_argument("--log-file", help="default: <audit-dir>/tidy-log.jsonl")
+    p.add_argument("--rollback-file", help="default: <audit-dir>/rollback.jsonl")
+    p.add_argument("--preview-file", help="default: <audit-dir>/tidy-preview.md")
+    p.add_argument("--tiers", type=int, nargs="+", choices=[1, 2],
+                   help="only propose/apply fixes of these tiers (default: both)")
     p.add_argument("--snapshot", default=str(SNAPSHOT_PATH))
     args = p.parse_args(argv)
     if args.rollback:

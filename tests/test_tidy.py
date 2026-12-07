@@ -440,6 +440,32 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(len(self.fake.posts), 1)
 
 
+class FileOptionTests(unittest.TestCase):
+    def test_tier2_run_writes_only_its_own_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            recs = [recipe(prep_time="5 min", cook_time="5 min", ingredients="PRINT\n1 egg ($0.10)")]
+            (d / "recipes.json").write_text(json.dumps(recs))
+            (d / "issues.csv").write_text("name,uid,source,problem,severity,detail,proposed_fix\n")
+            argv = ["--audit-dir", tmp, "--snapshot", str(d / "recipes.json"), "--tiers", "2",
+                    "--approvals-file", str(d / "a2.csv"), "--log-file", str(d / "l2.jsonl"),
+                    "--preview-file", str(d / "p2.md")]
+            with patch("builtins.print"):
+                self.assertEqual(tidy.main(argv), 0)
+            self.assertEqual(sorted(p.name for p in d.iterdir()),
+                             ["a2.csv", "issues.csv", "l2.jsonl", "p2.md", "recipes.json"])
+            rows = tidy.read_approvals(d / "a2.csv")
+            self.assertEqual([(r["fix_type"], r["tier"], r["approved"]) for r in rows], [("price_suffix", "2", "")])
+            # a Tier 1 row slipped into a Tier 2 approvals file is refused at apply time
+            t1 = [f for f in tidy.build_proposals(recs, [])["fixes"] if f.tier == 1][0].row()
+            t1["approved"] = "yes"
+            with (d / "a2.csv").open("a", newline="") as fh:
+                csv.DictWriter(fh, fieldnames=tidy.APPROVAL_COLUMNS).writerow(t1)
+            with patch("builtins.print"):
+                self.assertEqual(tidy.main(argv + ["--apply"]), 2)
+            self.assertIn("apply_refused", (d / "l2.jsonl").read_text())
+
+
 class NotAnMcpToolTests(unittest.TestCase):
     def test_servers_do_not_expose_tidy(self):
         root = Path(__file__).resolve().parent.parent / "paprika_mcp"
