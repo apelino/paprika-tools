@@ -58,8 +58,12 @@ class FakePaprika:
             if self.accept_posts and not self.drop_category_posts:
                 for item in body:
                     self.categories = [c for c in self.categories if c["uid"] != item["uid"]]
-                    self.categories.append(item)
+                    if not item.get("deleted"):
+                        self.categories.append(item)
             return httpx.Response(200, json={"result": self.accept_posts}, request=req)
+        if path == "/v2/sync/recipes/" and method == "GET":
+            stubs = [{"uid": r["uid"], "hash": r["hash"]} for r in self.recipes.values()]
+            return httpx.Response(200, json={"result": stubs}, request=req)
         if path.startswith("/v2/sync/recipe/"):
             uid = path.split("/")[4]
             if method == "GET":
@@ -366,7 +370,164 @@ class SetRecipeCategoriesTests(CategoryWriteTestCase):
             self.client.set_recipe_categories("R1", [SOUP], rollback_path=self.rollback)
 
 
+UNUSED = "AAAAAAAA-0000-4000-8000-000000000001"
+TRASH_ONLY = "AAAAAAAA-0000-4000-8000-000000000002"
+
+
+class CategoryUsageTests(CategoryWriteTestCase):
+    def test_maps_live_and_trashed_recipes(self):
+        self.fake.recipes["R2"] = {"uid": "R2", "name": "Old Soup", "hash": "h2",
+                                   "categories": [SOUP, COOKIES], "in_trash": True}
+        usage = self.client.build_category_usage()
+        self.assertEqual(usage, {COOKIES: ["Gingersnaps", "Old Soup (in trash)"],
+                                 SOUP: ["Old Soup (in trash)"]})
+        self.assertEqual(self.fake.posts(), [])
+
+    def test_raises_if_a_listed_recipe_cannot_be_read(self):
+        original = self.fake.__call__
+
+        def vanish(method, url, **kwargs):
+            if method == "GET" and url.endswith("/v2/sync/recipe/R1/"):
+                return httpx.Response(200, json={"result": None}, request=httpx.Request(method, url))
+            return original(method, url, **kwargs)
+
+        with patch("paprika_mcp.client.httpx.request", side_effect=vanish):
+            with self.assertRaisesRegex(RuntimeError, "R1"):
+                self.client.build_category_usage()
+
+
+class DeleteCategoryTests(CategoryWriteTestCase):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.protected = self.dir / "category-prep-verified.json"
+        self.protected.write_text(json.dumps({"time": "t", "targets": {"Soups & Stews": SOUP,
+                                                                       "Desserts": DESSERT}}))
+        self.log = self.dir / "category-delete-log.jsonl"
+        self.fake.categories += [category(UNUSED, "Old Stuff"), category(TRASH_ONLY, "Trash Only")]
+        self.fake.recipes["R2"] = {"uid": "R2", "name": "Binned", "hash": "h2",
+                                   "categories": [TRASH_ONLY], "in_trash": True}
+
+    def delete(self, uid, usage=None):
+        return self.client.delete_category(uid, usage, protected_path=self.protected, log_path=self.log)
+
+    def log_lines(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def assert_refused(self, uid, pattern, usage=None):
+        before = copy.deepcopy(self.fake.categories)
+        with self.assertRaisesRegex(ValueError, pattern):
+            self.delete(uid, usage)
+        self.assertEqual(self.fake.posts(), [])
+        self.assertEqual(self.log_lines(), [])
+        self.assertEqual(self.fake.categories, before)
+
+    def test_happy_path_logs_then_posts_deleted_record(self):
+        record = next(c for c in self.fake.categories if c["uid"] == UNUSED)
+        seen_at_post = []
+        original = self.fake.__call__
+
+        def spy(method, url, **kwargs):
+            if method == "POST":
+                seen_at_post.append(self.log_lines())
+            return original(method, url, **kwargs)
+
+        with patch("paprika_mcp.client.httpx.request", side_effect=spy):
+            result = self.delete(UNUSED)
+
+        (_, path, body), = self.fake.posts()
+        self.assertEqual(path, "/v2/sync/categories/")
+        self.assertEqual(body, [{**record, "deleted": True}])
+        self.assertEqual(seen_at_post, [[{"time": seen_at_post[0][0]["time"], "action": "DELETE",
+                                          "category": record}]])
+        self.assertEqual(result["deleted"], record)
+        self.assertNotIn(UNUSED, [c["uid"] for c in self.fake.categories])
+
+    def test_uses_given_usage_map_without_rescanning(self):
+        self.delete(UNUSED, usage={COOKIES: ["Gingersnaps"]})
+        recipe_reads = [c for c in self.fake.calls if c[1].startswith("/v2/sync/recipe")]
+        self.assertEqual(recipe_reads, [])
+        self.assertEqual(len(self.fake.posts()), 1)
+
+    def test_refuses_verified_target(self):
+        self.assert_refused(SOUP, "target")
+
+    def test_refuses_verified_target_even_if_unused(self):
+        self.assert_refused(SOUP, "target", usage={})
+
+    def test_refuses_when_protected_file_missing(self):
+        self.protected.unlink()
+        self.assert_refused(UNUSED, "cannot read protected targets")
+
+    def test_refuses_category_used_by_live_recipe(self):
+        self.protected.write_text(json.dumps({"targets": {}}))
+        self.fake.categories = [c for c in self.fake.categories if c["uid"] != COOKIES]
+        self.fake.categories.append(category(COOKIES, "Cookies"))  # top level, no children
+        self.assert_refused(COOKIES, "Gingersnaps")
+
+    def test_refuses_category_used_only_by_trashed_recipe(self):
+        self.assert_refused(TRASH_ONLY, r"Binned \(in trash\)")
+
+    def test_refuses_parent_of_another_category(self):
+        self.protected.write_text(json.dumps({"targets": {}}))
+        self.assert_refused(DESSERT, "parent of 'Cookies'", usage={})
+
+    def test_refuses_unknown_uid(self):
+        self.assert_refused("NOPE", "does not exist", usage={})
+
+    def test_raises_if_still_listed_after_delete(self):
+        self.fake.drop_category_posts = True
+        with self.assertRaisesRegex(RuntimeError, "still listed"):
+            self.delete(UNUSED, usage={})
+        self.assertEqual(len(self.log_lines()), 1)
+
+    def test_raises_if_another_category_changed(self):
+        original = self.fake.__call__
+
+        def tamper(method, url, **kwargs):
+            response = original(method, url, **kwargs)
+            if method == "POST":
+                for c in self.fake.categories:
+                    if c["uid"] == KIM:
+                        c["name"] = "Changed"
+            return response
+
+        with patch("paprika_mcp.client.httpx.request", side_effect=tamper):
+            with self.assertRaisesRegex(RuntimeError, KIM):
+                self.delete(UNUSED, usage={})
+
+    def test_raises_if_another_category_disappeared(self):
+        original = self.fake.__call__
+
+        def drop_kim(method, url, **kwargs):
+            response = original(method, url, **kwargs)
+            if method == "POST":
+                self.fake.categories = [c for c in self.fake.categories if c["uid"] != KIM]
+            return response
+
+        with patch("paprika_mcp.client.httpx.request", side_effect=drop_kim):
+            with self.assertRaisesRegex(RuntimeError, KIM):
+                self.delete(UNUSED, usage={})
+
+    def test_raises_when_paprika_rejects(self):
+        self.fake.accept_posts = False
+        with self.assertRaisesRegex(RuntimeError, "did not accept"):
+            self.delete(UNUSED, usage={})
+
+
 class ServerToolTests(unittest.TestCase):
+    def test_delete_category_is_not_an_mcp_tool(self):
+        from paprika_mcp import server
+
+        self.assertFalse(hasattr(server, "delete_category"))
+        self.assertFalse(hasattr(server, "build_category_usage"))
+        self.assertNotIn("delete_category", Path(server.__file__).read_text())
+
+
     def test_tools_delegate_to_client(self):
         from paprika_mcp import server
 

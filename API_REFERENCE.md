@@ -61,6 +61,9 @@ to the underlying API.
   - Posts the category's full existing record with only `name` changed. Refuses a blank name, an unknown UID, or a sibling name clash. Re-reads afterwards and raises if any other field differs.
 - `set_recipe_categories(recipe_uid, category_uids)`
   - Recipes store category **UIDs**, not names. Every UID must exist in `list_categories`; duplicates are refused. Before posting, appends `{time, recipe_uid, name, old, new}` as one JSON line to `~/claude-home/paprika-categorize/rollback.jsonl`. Changes only `categories` and the sync `hash`. Re-reads the recipe and raises if any other field differs or the categories were not applied. `photo_url` is not compared, because Paprika returns a newly signed temporary link on every read; `photo`, `photo_hash` and `photo_large` are compared. Local MCP server only; not exposed by the hosted server.
+- `build_category_usage()` and `delete_category(uid, usage?)` (Python client only; **not** an MCP tool on either server)
+  - `build_category_usage` reads every recipe once, live and trashed, and returns `{category uid: [recipe names]}`; trashed names end in ` (in trash)`. Raises if a listed recipe cannot be read.
+  - `delete_category` refuses a UID listed as a target in `~/claude-home/paprika-categorize/category-prep-verified.json` (and refuses everything if that file is missing), one used by any recipe (live or trashed), and one that is another category's parent. Appends the full record to `~/claude-home/paprika-categorize/category-delete-log.jsonl` before posting it back with `deleted: true`, then re-lists and raises if it is still listed or any other category changed.
 
 **Core read tools:**
 - `get_sync_status`, `list_recipes`, `list_cookbook_recipes`, `get_recipe`, `list_cookbooks`, `list_categories(cookbook_uid?)`, `list_pantry_locations`, `list_pantry_items`, `list_saved_searches`, `list_grocery_lists`, `list_grocery_items`, `list_meal_plans`, `list_menus`, `list_menu_items`
@@ -574,6 +577,15 @@ This follows the same bulk-array sync pattern as grocery lists, menus and meals.
 A record with an existing `uid` replaces that category, so renames must send the
 full record. Not yet verified against the live API; `create_category` and
 `rename_category` re-read the list after posting to confirm the change.
+
+#### Delete a Category
+
+POST the category's full existing record with `"deleted": true` to the same
+endpoint. Verified against the live API on 2026-12-07 with a throwaway
+category: Paprika answered `{"result": true}`, the category disappeared from
+`GET /v2/sync/categories/`, and no other category changed. Recipes that still
+list the deleted UID in `categories` are not updated by Paprika, so check usage
+first.
 
 ---
 

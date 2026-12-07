@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import json
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,7 +12,10 @@ from typing import Optional
 import httpx
 
 BASE_URL = "https://www.paprikaapp.com/api"
-DEFAULT_ROLLBACK_PATH = Path.home() / "claude-home" / "paprika-categorize" / "rollback.jsonl"
+CATEGORIZE_DIR = Path.home() / "claude-home" / "paprika-categorize"
+DEFAULT_ROLLBACK_PATH = CATEGORIZE_DIR / "rollback.jsonl"
+DEFAULT_PROTECTED_CATEGORIES_PATH = CATEGORIZE_DIR / "category-prep-verified.json"
+DEFAULT_CATEGORY_DELETE_LOG = CATEGORIZE_DIR / "category-delete-log.jsonl"
 
 
 class PaprikaAuthError(RuntimeError):
@@ -384,6 +388,89 @@ class PaprikaClient:
             )
         return {"result": True, "recipe_uid": recipe_uid, "name": original.get("name"),
                 "old": entry["old"], "new": entry["new"], "rollback_file": str(path)}
+
+    def build_category_usage(self, *, pace_seconds: float = 0.0) -> dict[str, list[str]]:
+        """Map every category UID used by any recipe to those recipes' names.
+
+        Reads every recipe once, live and trashed alike (trashed names get a
+        `` (in trash)`` suffix). Raises if any listed recipe cannot be read, since
+        an incomplete map could let a category in use look unused.
+        """
+        usage: dict[str, list[str]] = {}
+        for i, stub in enumerate(self.list_recipes()):
+            if i and pace_seconds:
+                time.sleep(pace_seconds)
+            recipe = self.get_recipe(stub["uid"])
+            if not recipe:
+                raise RuntimeError(f"recipe {stub['uid']} is listed but could not be read")
+            name = str(recipe.get("name") or stub["uid"])
+            if recipe.get("in_trash"):
+                name += " (in trash)"
+            for cat_uid in recipe.get("categories") or []:
+                usage.setdefault(cat_uid, []).append(name)
+        return usage
+
+    def delete_category(self, uid: str, usage: dict[str, list[str]] | None = None, *,
+                        protected_path: Path | None = None, log_path: Path | None = None) -> dict:
+        """Delete one unused category. Not exposed as an MCP tool.
+
+        Refuses a UID that is a target in the verified category plan
+        (``category-prep-verified.json``; refuses everything if that file is
+        missing or unreadable), one referenced by any recipe, live or trashed
+        (``usage`` from ``build_category_usage``; built here when omitted), and
+        one that is the parent of another category. Appends the full record to
+        the delete log before posting it back with ``deleted: true``. Re-lists
+        afterwards and raises if it is still listed or any other category changed.
+        """
+        protected_file = Path(protected_path) if protected_path else DEFAULT_PROTECTED_CATEGORIES_PATH
+        try:
+            protected = set(json.loads(protected_file.read_text())["targets"].values())
+        except Exception as exc:
+            raise ValueError(f"refusing to delete: cannot read protected targets from {protected_file}: {exc}")
+        if uid in protected:
+            raise ValueError(f"refusing to delete {uid}: it is a target in {protected_file.name}")
+
+        categories = self.list_categories()
+        current = next((c for c in categories if c.get("uid") == uid), None)
+        if current is None:
+            raise ValueError(f"category {uid!r} does not exist")
+        children = [c for c in categories if c.get("parent_uid") == uid]
+        if children:
+            names = ", ".join(repr(c.get("name")) for c in children)
+            raise ValueError(f"refusing to delete {current.get('name')!r}: it is the parent of {names}")
+
+        if usage is None:
+            usage = self.build_category_usage()
+        used_by = usage.get(uid) or []
+        if used_by:
+            raise ValueError(
+                f"refusing to delete {current.get('name')!r}: used by {len(used_by)} recipe(s): "
+                f"{', '.join(used_by[:5])}{' ...' if len(used_by) > 5 else ''}"
+            )
+
+        path = Path(log_path) if log_path else DEFAULT_CATEGORY_DELETE_LOG
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 "action": "DELETE", "category": current}
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        response = self._post_gzip_array("/v2/sync/categories/", [{**current, "deleted": True}])
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept the category delete: {response!r}")
+
+        after = self.list_categories()
+        if any(c.get("uid") == uid for c in after):
+            raise RuntimeError(f"category {uid} is still listed after the delete")
+        before_others = {c.get("uid"): c for c in categories if c.get("uid") != uid}
+        after_others = {c.get("uid"): c for c in after}
+        if after_others != before_others:
+            changed = sorted(u for u in set(before_others) | set(after_others)
+                             if before_others.get(u) != after_others.get(u))
+            raise RuntimeError(f"other categories changed during the delete of {uid}: {', '.join(changed)}")
+        return {"result": True, "deleted": current, "log_file": str(path)}
 
     def list_pantry_locations(self) -> list[dict]:
         """Return Paprika 4 pantry locations."""
