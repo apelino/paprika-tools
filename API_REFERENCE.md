@@ -55,6 +55,12 @@ to the underlying API.
 - `save_saved_search(name, rules, sort_order?, order_flag?, uid?)`
 - `add_menu_item(menu_uid, name, day, recipe_uid?, order_flag?, type_uid?, scale?, is_ingredient?)`
 - `add_pantry_items(items, location_name?)` and `remove_pantry_items(names, location_name?, out_of_stock_only?)` - Same behavior as the remote tools below.
+- `create_category(name, parent_uid?)`
+  - Creates a category in the default cookbook (`cookbook_uid: null`) with an uppercase UUID4 and `order_flag: 0`. Refuses a blank name, an unknown `parent_uid`, or a name already used under the same parent (compared case-insensitively, ignoring surrounding spaces). Re-reads the category list afterwards and raises if the new category is missing.
+- `rename_category(uid, new_name)`
+  - Posts the category's full existing record with only `name` changed. Refuses a blank name, an unknown UID, or a sibling name clash. Re-reads afterwards and raises if any other field differs.
+- `set_recipe_categories(recipe_uid, category_uids)`
+  - Recipes store category **UIDs**, not names. Every UID must exist in `list_categories`; duplicates are refused. Before posting, appends `{time, recipe_uid, name, old, new}` as one JSON line to `~/claude-home/paprika-categorize/rollback.jsonl`. Changes only `categories` and the sync `hash`. Re-reads the recipe and raises if any other field differs or the categories were not applied. Local MCP server only; not exposed by the hosted server.
 
 **Core read tools:**
 - `get_sync_status`, `list_recipes`, `list_cookbook_recipes`, `get_recipe`, `list_cookbooks`, `list_categories(cookbook_uid?)`, `list_pantry_locations`, `list_pantry_items`, `list_saved_searches`, `list_grocery_lists`, `list_grocery_items`, `list_meal_plans`, `list_menus`, `list_menu_items`
@@ -533,6 +539,41 @@ data: <gzip-compressed JSON array>
 3. Generate uppercase UUID4 identifiers for new menus and items.
 4. A menu item references its parent through `menu_uid` and may optionally reference a recipe through `recipe_uid`.
 5. The `menus` and `menuitems` values returned by `/status/` are change counters, not record counts.
+
+---
+
+### Categories
+
+#### List Categories
+
+```http
+GET /v2/sync/categories/
+Authorization: Bearer <token>
+```
+
+Each record has `uid`, `name`, `order_flag`, `parent_uid` (null for top level)
+and `cookbook_uid` (null in the default cookbook). Recipe `categories` arrays
+were observed to contain these UIDs, not names.
+
+#### Create or Update Categories
+
+```http
+POST /v2/sync/categories/
+Authorization: Bearer <token>
+Content-Type: multipart/form-data
+
+data: <gzip-compressed JSON array of complete category records>
+```
+
+```json
+[{"uid": "UPPERCASE-UUID4", "name": "Main Dishes", "order_flag": 0,
+  "parent_uid": null, "cookbook_uid": null}]
+```
+
+This follows the same bulk-array sync pattern as grocery lists, menus and meals.
+A record with an existing `uid` replaces that category, so renames must send the
+full record. Not yet verified against the live API; `create_category` and
+`rename_category` re-read the list after posting to confirm the change.
 
 ---
 

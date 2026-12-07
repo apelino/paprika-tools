@@ -2,6 +2,7 @@ import base64
 import gzip
 import hashlib
 import json
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Optional
 import httpx
 
 BASE_URL = "https://www.paprikaapp.com/api"
+DEFAULT_ROLLBACK_PATH = Path.home() / "claude-home" / "paprika-categorize" / "rollback.jsonl"
 
 
 class PaprikaAuthError(RuntimeError):
@@ -233,6 +235,150 @@ class PaprikaClient:
     def list_categories(self) -> list:
         """Return all recipe categories."""
         return self._request("GET", "/v2/sync/categories/")["result"]
+
+    # --- Category writes (narrow) ---
+
+    @staticmethod
+    def _same_name(a: str | None, b: str | None) -> bool:
+        return str(a or "").strip().casefold() == str(b or "").strip().casefold()
+
+    def _sibling_named(self, categories: list[dict], name: str, parent_uid: str | None,
+                       exclude_uid: str | None = None) -> dict | None:
+        for category in categories:
+            if category.get("uid") == exclude_uid:
+                continue
+            if category.get("parent_uid") == parent_uid and self._same_name(category.get("name"), name):
+                return category
+        return None
+
+    def create_category(self, name: str, parent_uid: str | None = None) -> dict:
+        """Create a category in the default cookbook through the category sync endpoint.
+
+        Refuses a blank name, an unknown parent, and a name that already exists
+        (case- and surrounding-space-insensitive) under the same parent. After
+        posting, re-reads the categories and raises if the new one is missing.
+        """
+        clean = str(name or "").strip()
+        if not clean:
+            raise ValueError("name must not be empty")
+        categories = self.list_categories()
+        if parent_uid is not None and not any(c.get("uid") == parent_uid for c in categories):
+            raise ValueError(f"parent category {parent_uid!r} does not exist")
+        existing = self._sibling_named(categories, clean, parent_uid)
+        if existing:
+            raise ValueError(
+                f"a category named {existing.get('name')!r} already exists under this parent "
+                f"(uid {existing.get('uid')})"
+            )
+        category = {
+            "uid": str(uuid.uuid4()).upper(),
+            "name": clean,
+            "order_flag": 0,
+            "parent_uid": parent_uid,
+            "cookbook_uid": None,
+        }
+        response = self._post_gzip_array("/v2/sync/categories/", [category])
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept category creation: {response!r}")
+        saved = next((c for c in self.list_categories() if c.get("uid") == category["uid"]), None)
+        if saved is None:
+            raise RuntimeError(f"Paprika accepted the post but category {category['uid']} is not listed")
+        return {"result": True, "category": saved}
+
+    def rename_category(self, uid: str, new_name: str) -> dict:
+        """Change only a category's name, posting its full existing record.
+
+        Refuses a blank name, an unknown UID, and a name already used by a
+        sibling. After posting, re-reads the category and raises if any field
+        other than the name differs, or if the name did not change.
+        """
+        clean = str(new_name or "").strip()
+        if not clean:
+            raise ValueError("new_name must not be empty")
+        categories = self.list_categories()
+        current = next((c for c in categories if c.get("uid") == uid), None)
+        if current is None:
+            raise ValueError(f"category {uid!r} does not exist")
+        clash = self._sibling_named(categories, clean, current.get("parent_uid"), exclude_uid=uid)
+        if clash:
+            raise ValueError(
+                f"a category named {clash.get('name')!r} already exists under this parent "
+                f"(uid {clash.get('uid')})"
+            )
+        updated = {**current, "name": clean}
+        response = self._post_gzip_array("/v2/sync/categories/", [updated])
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept category rename: {response!r}")
+        saved = next((c for c in self.list_categories() if c.get("uid") == uid), None)
+        if saved is None:
+            raise RuntimeError(f"category {uid} is no longer listed after the rename")
+        if saved != updated:
+            diff = sorted(k for k in set(saved) | set(updated) if saved.get(k) != updated.get(k))
+            raise RuntimeError(f"category {uid} differs from the intended rename in: {', '.join(diff)}")
+        return {"result": True, "old_name": current.get("name"), "category": saved}
+
+    def set_recipe_categories(self, recipe_uid: str, category_uids: list[str],
+                              rollback_path: Path | None = None) -> dict:
+        """Replace one recipe's ``categories`` field and nothing else.
+
+        Every UID must exist in ``list_categories``. Before posting, appends the
+        old and new lists to the rollback file. Only ``categories`` and the sync
+        ``hash`` (which Paprika requires to change) are altered. After posting,
+        re-reads the recipe and raises if any other field differs or if the
+        categories were not applied.
+        """
+        if not isinstance(category_uids, list) or not all(isinstance(u, str) for u in category_uids):
+            raise ValueError("category_uids must be a list of category UID strings")
+        if len(set(category_uids)) != len(category_uids):
+            raise ValueError("category_uids contains duplicates")
+        known = {c.get("uid") for c in self.list_categories()}
+        unknown = [u for u in category_uids if u not in known]
+        if unknown:
+            raise ValueError(f"unknown category UIDs: {', '.join(unknown)}")
+        original = self.get_recipe(recipe_uid)
+        if not original:
+            raise ValueError(f"recipe {recipe_uid!r} was not found")
+
+        path = Path(rollback_path) if rollback_path else DEFAULT_ROLLBACK_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "recipe_uid": recipe_uid,
+            "name": original.get("name"),
+            "old": list(original.get("categories") or []),
+            "new": list(category_uids),
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        recipe = {**original, "categories": list(category_uids)}
+        recipe["hash"] = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
+        response = self._post_gzip_object(f"/v2/sync/recipe/{recipe_uid}/", recipe)
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept the category change: {response!r}")
+
+        after = self.get_recipe(recipe_uid)
+        if not after:
+            raise RuntimeError(f"recipe {recipe_uid} could not be re-read after the change")
+        ignored = {"categories", "hash"}
+        changed = sorted(
+            k for k in (set(original) | set(after)) - ignored
+            if original.get(k) != after.get(k)
+        )
+        if changed:
+            raise RuntimeError(
+                f"recipe {recipe_uid} changed outside categories: {', '.join(changed)}; "
+                f"old categories are in {path}"
+            )
+        if list(after.get("categories") or []) != list(category_uids):
+            raise RuntimeError(
+                f"recipe {recipe_uid} categories are {after.get('categories')!r}, "
+                f"expected {category_uids!r}; old categories are in {path}"
+            )
+        return {"result": True, "recipe_uid": recipe_uid, "name": original.get("name"),
+                "old": entry["old"], "new": entry["new"], "rollback_file": str(path)}
 
     def list_pantry_locations(self) -> list[dict]:
         """Return Paprika 4 pantry locations."""

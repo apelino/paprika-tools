@@ -215,6 +215,49 @@ def list_categories(cookbook_uid: str | None = None) -> list[dict]:
 
 
 @mcp.tool()
+def create_category(name: str, parent_uid: str | None = None) -> dict:
+    """Create a recipe category in the default cookbook.
+
+    Refuses a blank name, an unknown parent, or a name already used under the
+    same parent (case-insensitive). Returns the saved category with its UID.
+
+    Args:
+        name: Category display name.
+        parent_uid: Optional UID of the parent category, from list_categories.
+    """
+    return _client().create_category(name=name, parent_uid=parent_uid)
+
+
+@mcp.tool()
+def rename_category(uid: str, new_name: str) -> dict:
+    """Rename a category, changing nothing else about it.
+
+    Refuses a blank name, an unknown UID, or a name a sibling already uses.
+
+    Args:
+        uid: Category UID from list_categories.
+        new_name: The new display name.
+    """
+    return _client().rename_category(uid=uid, new_name=new_name)
+
+
+@mcp.tool()
+def set_recipe_categories(recipe_uid: str, category_uids: list[str]) -> dict:
+    """Replace one recipe's categories with the given category UIDs; nothing else changes.
+
+    Recipes store category UIDs (from list_categories), not names. Every UID
+    must exist. The old list is appended to
+    ~/claude-home/paprika-categorize/rollback.jsonl before the change, and the
+    recipe is re-read afterwards to confirm no other field changed.
+
+    Args:
+        recipe_uid: The recipe's UID.
+        category_uids: The complete new list of category UIDs ([] clears them).
+    """
+    return _client().set_recipe_categories(recipe_uid=recipe_uid, category_uids=category_uids)
+
+
+@mcp.tool()
 def list_pantry_locations() -> list[dict]:
     """List pantry locations with UIDs, display order, and default status."""
     return _client().list_pantry_locations()
