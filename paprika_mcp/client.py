@@ -10,8 +10,46 @@ from typing import Optional
 
 import httpx
 
+from .recipe_times import total_from_prep_cook
+
 BASE_URL = "https://www.paprikaapp.com/api"
 DEFAULT_ROLLBACK_PATH = Path.home() / "claude-home" / "paprika-categorize" / "rollback.jsonl"
+
+
+def build_recipe_payload(
+    name: str, ingredients: str = "", directions: str = "",
+    description: str = "", notes: str = "", servings: str = "",
+    prep_time: str = "", cook_time: str = "", categories: list[str] | None = None,
+    cookbook_uid: str | None = None, source: str = "", source_url: str = "",
+    total_time: str = "",
+) -> dict:
+    """Build the full record ``create_recipe`` posts, without sending it.
+
+    Total time: a non-blank ``total_time`` is used as given (trimmed).
+    Otherwise, if ``prep_time`` and ``cook_time`` are both plain durations
+    ("15 mins", "1 hr 10 min"), it is their sum ("1 hr 25 min"). Otherwise it
+    stays blank: ranges, "about" and other free text are never guessed at.
+    """
+    if not name.strip():
+        raise ValueError("name must not be empty")
+    total = str(total_time or "").strip() or total_from_prep_cook(prep_time, cook_time)
+    uid = str(uuid.uuid4()).upper()
+    return {
+        "uid": uid, "name": name.strip(), "ingredients": ingredients,
+        "directions": directions, "description": description, "notes": notes,
+        "nutritional_info": "", "servings": servings, "servings_min": None,
+        "servings_max": None, "difficulty": "", "prep_time": prep_time,
+        "prep_minutes": None, "cook_time": cook_time, "cook_minutes": None,
+        "total_time": total, "total_minutes": None, "nutrition": None,
+        "metadata_version": None, "rating": 0, "categories": categories or [],
+        "cookbook_uid": cookbook_uid, "source": source, "source_url": source_url,
+        "image_url": "", "photo": "", "photo_hash": "",
+        "photo_large": None, "photo_url": None,
+        "hash": hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
+        "created": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "on_favorites": False, "on_grocery_list": None,
+        "in_trash": False, "is_pinned": False, "scale": None,
+    }
 
 
 class PaprikaAuthError(RuntimeError):
@@ -158,27 +196,19 @@ class PaprikaClient:
         description: str = "", notes: str = "", servings: str = "",
         prep_time: str = "", cook_time: str = "", categories: list[str] | None = None,
         cookbook_uid: str | None = None, source: str = "", source_url: str = "",
+        total_time: str = "",
     ) -> dict:
-        """Create a complete recipe record using Paprika's individual sync endpoint."""
-        if not name.strip():
-            raise ValueError("name must not be empty")
-        uid = str(uuid.uuid4()).upper()
-        recipe = {
-            "uid": uid, "name": name.strip(), "ingredients": ingredients,
-            "directions": directions, "description": description, "notes": notes,
-            "nutritional_info": "", "servings": servings, "servings_min": None,
-            "servings_max": None, "difficulty": "", "prep_time": prep_time,
-            "prep_minutes": None, "cook_time": cook_time, "cook_minutes": None,
-            "total_time": "", "total_minutes": None, "nutrition": None,
-            "metadata_version": None, "rating": 0, "categories": categories or [],
-            "cookbook_uid": cookbook_uid, "source": source, "source_url": source_url,
-            "image_url": "", "photo": "", "photo_hash": "",
-            "photo_large": None, "photo_url": None,
-            "hash": hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
-            "created": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            "on_favorites": False, "on_grocery_list": None,
-            "in_trash": False, "is_pinned": False, "scale": None,
-        }
+        """Create a complete recipe record using Paprika's individual sync endpoint.
+
+        ``total_time`` is saved as given; when it is blank and both prep and
+        cook time are plain durations, it is saved as their sum.
+        """
+        recipe = build_recipe_payload(
+            name, ingredients, directions, description, notes, servings,
+            prep_time, cook_time, categories, cookbook_uid, source, source_url,
+            total_time,
+        )
+        uid = recipe["uid"]
         response = self._post_gzip_object(f"/v2/sync/recipe/{uid}/", recipe)
         if response.get("result") is not True:
             raise RuntimeError(f"Paprika did not accept recipe creation: {response!r}")

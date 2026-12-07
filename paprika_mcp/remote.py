@@ -308,16 +308,19 @@ def create_recipe(
     description: str = "", notes: str = "", servings: str = "",
     prep_time: str = "", cook_time: str = "", categories: list[str] | None = None,
     cookbook_uid: str | None = None, source: str = "", source_url: str = "",
+    total_time: str = "",
 ) -> dict:
     """Create a recipe and return its UID and submitted record.
 
     Ingredients and directions are newline-separated text. Use list_cookbooks
-    to get a cookbook_uid, or omit it for the default cookbook. Read the new
+    to get a cookbook_uid, or omit it for the default cookbook. total_time is
+    optional: when blank it is saved as prep + cook if both are plain durations. Read the new
     recipe with get_recipe(uid); hosted search can lag until its next index sync.
     """
     return _client().create_recipe(
         name, ingredients, directions, description, notes, servings,
         prep_time, cook_time, categories, cookbook_uid, source, source_url,
+        total_time,
     )
 
 
