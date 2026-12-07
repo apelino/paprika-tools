@@ -12,6 +12,8 @@ import httpx
 
 BASE_URL = "https://www.paprikaapp.com/api"
 DEFAULT_ROLLBACK_PATH = Path.home() / "claude-home" / "paprika-categorize" / "rollback.jsonl"
+# The only recipe fields the client-only tidy script may change.
+TIDY_FIELDS = ("total_time", "ingredients", "directions")
 
 
 class PaprikaAuthError(RuntimeError):
@@ -384,6 +386,81 @@ class PaprikaClient:
             )
         return {"result": True, "recipe_uid": recipe_uid, "name": original.get("name"),
                 "old": entry["old"], "new": entry["new"], "rollback_file": str(path)}
+
+    # --- Recipe tidy write (client-only: deliberately not an MCP tool) ---
+
+    def tidy_recipe_fields(self, recipe_uid: str, changes: dict, expected: dict,
+                           rollback_path: Path, rollback_meta: dict | None = None) -> dict:
+        """Change only ``total_time``, ``ingredients`` and/or ``directions`` of one recipe.
+
+        Used by the tidy script, never by the MCP servers. Guards, in order:
+        refuses any field outside TIDY_FIELDS, an empty change and a value
+        that is not a string; re-reads the live recipe and refuses unless it
+        equals ``expected`` on every field except ``photo_url`` (a signed link
+        Paprika regenerates on every read); refuses a recipe in the trash;
+        appends the full live record to ``rollback_path`` and fsyncs it before
+        posting; posts the full record with only the changed fields and a new
+        sync ``hash``; re-reads and raises unless the changed fields hold the
+        new values and every other field except ``hash`` and ``photo_url`` is
+        unchanged. Never creates, deletes or trashes a recipe.
+        """
+        if not changes:
+            raise ValueError("no changes given")
+        outside = sorted(set(changes) - set(TIDY_FIELDS))
+        if outside:
+            raise ValueError(f"tidy may change only {', '.join(TIDY_FIELDS)}; refused: {', '.join(outside)}")
+        if not all(isinstance(v, str) for v in changes.values()):
+            raise ValueError("tidy values must be strings")
+        ignored = {"photo_url"}
+        live = self.get_recipe(recipe_uid)
+        if not live:
+            raise ValueError(f"recipe {recipe_uid!r} was not found")
+        drift = sorted(k for k in (set(live) | set(expected)) - ignored if live.get(k) != expected.get(k))
+        if drift:
+            raise RuntimeError(f"recipe {recipe_uid} changed since it was checked: {', '.join(drift)}")
+        if live.get("in_trash"):
+            raise RuntimeError(f"recipe {recipe_uid} is in the trash; tidy leaves the trash alone")
+
+        path = Path(rollback_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "entry_id": str(uuid.uuid4()),
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "recipe_uid": recipe_uid,
+            "name": live.get("name"),
+            "fields": sorted(changes),
+            "new": dict(changes),
+            "record": live,
+            **(rollback_meta or {}),
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        recipe = {**live, **changes}
+        recipe["hash"] = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
+        response = self._post_gzip_object(f"/v2/sync/recipe/{recipe_uid}/", recipe)
+        if response.get("result") is not True:
+            raise RuntimeError(f"Paprika did not accept the tidy change: {response!r}; original is in {path}")
+
+        after = self.get_recipe(recipe_uid)
+        if not after:
+            raise RuntimeError(f"recipe {recipe_uid} could not be re-read after the change; original is in {path}")
+        changed = sorted(
+            k for k in (set(live) | set(after)) - ignored - {"hash"} - set(changes)
+            if live.get(k) != after.get(k)
+        )
+        if changed:
+            raise RuntimeError(
+                f"recipe {recipe_uid} changed outside {', '.join(sorted(changes))}: {', '.join(changed)}; "
+                f"original is in {path}"
+            )
+        wrong = sorted(k for k, v in changes.items() if after.get(k) != v)
+        if wrong:
+            raise RuntimeError(f"recipe {recipe_uid} did not take the new {', '.join(wrong)}; original is in {path}")
+        return {"result": True, "recipe_uid": recipe_uid, "name": live.get("name"),
+                "fields": sorted(changes), "entry_id": entry["entry_id"], "after": after}
 
     def list_pantry_locations(self) -> list[dict]:
         """Return Paprika 4 pantry locations."""
