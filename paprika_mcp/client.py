@@ -325,7 +325,9 @@ class PaprikaClient:
         old and new lists to the rollback file. Only ``categories`` and the sync
         ``hash`` (which Paprika requires to change) are altered. After posting,
         re-reads the recipe and raises if any other field differs or if the
-        categories were not applied.
+        categories were not applied. ``photo_url`` is not compared: it is a
+        signed temporary link that changes on every read. ``photo``,
+        ``photo_hash`` and ``photo_large`` are compared.
         """
         if not isinstance(category_uids, list) or not all(isinstance(u, str) for u in category_uids):
             raise ValueError("category_uids must be a list of category UID strings")
@@ -362,7 +364,10 @@ class PaprikaClient:
         after = self.get_recipe(recipe_uid)
         if not after:
             raise RuntimeError(f"recipe {recipe_uid} could not be re-read after the change")
-        ignored = {"categories", "hash"}
+        # photo_url is a signed, expiring S3 link that Paprika regenerates on
+        # every read, so it always differs. photo, photo_hash and photo_large
+        # identify the actual image and are still compared.
+        ignored = {"categories", "hash", "photo_url"}
         changed = sorted(
             k for k in (set(original) | set(after)) - ignored
             if original.get(k) != after.get(k)

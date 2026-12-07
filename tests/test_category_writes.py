@@ -296,6 +296,61 @@ class SetRecipeCategoriesTests(CategoryWriteTestCase):
         with self.assertRaisesRegex(RuntimeError, "photo_hash"):
             self.client.set_recipe_categories("R1", [SOUP], rollback_path=self.rollback)
 
+    def _re_sign_photo_url_on_every_read(self):
+        """Mimic Paprika: each recipe GET returns a freshly signed photo_url."""
+        original = self.fake.__call__
+        reads = []
+
+        def signing(method, url, **kwargs):
+            response = original(method, url, **kwargs)
+            if method == "GET" and "/v2/sync/recipe/" in url:
+                data = response.json()
+                if data["result"]:
+                    reads.append(len(reads) + 1)
+                    data["result"]["photo_url"] = (
+                        "http://s3.amazonaws.com/uploads.paprikaapp.com/1/PHOTO.jpg"
+                        f"?Expires={1796613000 + len(reads)}&Signature=sig{len(reads)}"
+                    )
+                return httpx.Response(200, json=data, request=response.request)
+            return response
+
+        return signing, reads
+
+    def test_passes_when_only_photo_url_differs_between_reads(self):
+        self.fake.recipes["R1"].update(photo="PHOTO.jpg", photo_large=None)
+        signing, reads = self._re_sign_photo_url_on_every_read()
+        with patch("paprika_mcp.client.httpx.request", side_effect=signing):
+            result = self.client.set_recipe_categories("R1", [SOUP], rollback_path=self.rollback)
+        self.assertEqual(len(reads), 2)  # before and after reads saw different links
+        self.assertTrue(result["result"])
+        self.assertEqual(self.fake.recipes["R1"]["categories"], [SOUP])
+
+    def test_raises_if_photo_hash_differs_even_with_re_signed_photo_url(self):
+        self.fake.recipes["R1"].update(photo="PHOTO.jpg", photo_large=None)
+
+        def mutate(recipe):
+            recipe["photo_hash"] = "OTHER"
+            return recipe
+
+        self.fake.mutate_on_recipe_post = mutate
+        signing, _ = self._re_sign_photo_url_on_every_read()
+        with patch("paprika_mcp.client.httpx.request", side_effect=signing):
+            with self.assertRaisesRegex(RuntimeError, r"changed outside categories: photo_hash;"):
+                self.client.set_recipe_categories("R1", [SOUP], rollback_path=self.rollback)
+
+    def test_raises_if_photo_or_photo_large_differs(self):
+        for field, new_value in (("photo", "OTHER.jpg"), ("photo_large", "LARGE.jpg")):
+            with self.subTest(field=field):
+                self.fake.recipes["R1"].update(photo="PHOTO.jpg", photo_large=None)
+
+                def mutate(recipe, field=field, new_value=new_value):
+                    recipe[field] = new_value
+                    return recipe
+
+                self.fake.mutate_on_recipe_post = mutate
+                with self.assertRaisesRegex(RuntimeError, rf"changed outside categories: {field};"):
+                    self.client.set_recipe_categories("R1", [SOUP], rollback_path=self.rollback)
+
     def test_raises_if_categories_not_applied(self):
         def mutate(recipe):
             recipe["categories"] = [COOKIES]

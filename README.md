@@ -146,7 +146,7 @@ $HOME/.local/bin/paprika-mcp --help
 | `list_categories(cookbook_uid?)` | List categories across all cookbooks or within one cookbook |
 | `create_category(name, parent_uid?)` | Create a category in the default cookbook; refuses blank or duplicate names under the same parent |
 | `rename_category(uid, new_name)` | Rename a category without changing anything else |
-| `set_recipe_categories(recipe_uid, category_uids)` | Replace one recipe's category UIDs, logging the old list to a rollback file and verifying nothing else changed |
+| `set_recipe_categories(recipe_uid, category_uids)` | Replace one recipe's category UIDs, logging the old list to a rollback file and verifying nothing else changed (the temporary `photo_url` link is not compared) |
 | `list_pantry_locations` | List pantry locations |
 | `list_pantry_items(location_uid?, include_out_of_stock?)` | List pantry items, optionally by location |
 | `add_pantry_items(items, location_name?)` | Add items to a pantry location by name; restocks out-of-stock ones |
