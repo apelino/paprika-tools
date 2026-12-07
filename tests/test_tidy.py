@@ -315,7 +315,7 @@ class CommandTests(unittest.TestCase):
             w = csv.DictWriter(fh, fieldnames=["name", "uid", "source", "problem", "severity", "detail", "proposed_fix"])
             w.writeheader()
         self.args = Namespace(audit_dir=str(self.dir), snapshot=str(self.dir / "recipes.json"),
-                              limit=0, uid=None, apply=False, rollback=False)
+                              limit=0, uid=None, apply=False, rollback=False, delay=0)
         self.fake = FakePaprika(self.recipes)
         self.client = PaprikaClient(token="t")
         self.patch = patch("paprika_mcp.client.httpx.request", side_effect=self.fake.request)
@@ -368,6 +368,48 @@ class CommandTests(unittest.TestCase):
         self.assertIn("applied", events)
         # a second run skips the recipe instead of refusing it
         self.assertEqual(self.apply(), 0)
+        self.assertEqual(len(self.fake.posts), 1)
+
+    def test_several_fixes_for_one_recipe_are_one_write(self):
+        self.recipes[1]["prep_time"], self.recipes[1]["cook_time"] = "5 min", "5 min"
+        (self.dir / "recipes.json").write_text(json.dumps(self.recipes))
+        self.fake.store["B"].update(prep_time="5 min", cook_time="5 min")
+        with patch("builtins.print"):
+            tidy.cmd_dry_run(self.args)
+        self.approve("B")
+        self.assertEqual(self.apply(), 0)
+        [posted] = self.fake.posts
+        self.assertEqual((posted["total_time"], posted["ingredients"]), ("10 min", "1 egg"))
+        [entry] = [json.loads(l) for l in (self.dir / "rollback.jsonl").read_text().splitlines()]
+        self.assertEqual(entry["fields"], ["ingredients", "total_time"])
+        self.assertEqual(len(entry["fix_ids"]), 2)
+
+    def test_limit_counts_only_pending_recipes(self):
+        self.approve("A")
+        self.apply()
+        self.approve("A", "B", "C")
+        self.args.limit = 1
+        self.assertEqual(self.apply(), 0)
+        self.assertEqual([p["uid"] for p in self.fake.posts], ["A", "B"])
+        self.assertEqual(self.apply(), 0)
+        self.assertEqual([p["uid"] for p in self.fake.posts], ["A", "B", "C"])
+
+    def test_delay_waits_between_writes_only(self):
+        self.approve("A", "B", "C")
+        self.args.delay = 1.0
+        with patch("paprika_mcp.tidy.time.sleep") as sleep:
+            self.assertEqual(self.apply(), 0)
+        self.assertEqual(len(self.fake.posts), 3)
+        self.assertEqual(sleep.call_count, 2)
+        sleep.assert_called_with(1.0)
+
+    def test_recipe_tidied_with_other_fixes_is_refused(self):
+        self.approve("A")
+        self.apply()
+        with (self.dir / "tidy-log.jsonl").open("a") as fh:
+            fh.write(json.dumps({"action": "applied", "recipe_uid": "B", "fix_ids": ["other"]}) + "\n")
+        self.approve("A", "B")
+        self.assertEqual(self.apply(), 2)
         self.assertEqual(len(self.fake.posts), 1)
 
     def test_snapshot_drift_stops_the_whole_run(self):

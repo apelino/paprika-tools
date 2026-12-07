@@ -22,6 +22,7 @@ import csv
 import json
 import re
 import sys
+import time
 import uuid
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
@@ -631,11 +632,25 @@ def cmd_apply(args, client=None) -> int:
         by_recipe[f.recipe_uid].append(f)
     done = _applied_before(log_path)
     order = sorted(by_recipe, key=lambda u: (snap_by_uid[u].get("name") or "").casefold())
+    # A recipe already tidied with exactly these fixes is done. One tidied with
+    # other fixes no longer matches the snapshot, so new fixes for it are refused.
+    partial = [u for u in order if u in done and done[u] != {f.fix_id for f in by_recipe[u]}]
+    if partial:
+        names = ", ".join(snap_by_uid[u].get("name") or u for u in partial)
+        log(log_path, {"run_id": run_id, "action": "apply_refused",
+                       "reason": f"already tidied with different fixes: {names}"})
+        print(f"REFUSED: already tidied with different fixes (would not match the snapshot): {names}")
+        return 2
+    already = [u for u in order if u in done]
+    order = [u for u in order if u not in done]
     if args.limit:
         order = order[:args.limit]
+    delay = float(getattr(args, "delay", 0) or 0)
     log(log_path, {"run_id": run_id, "action": "apply_start", "approved_fixes": len(chosen),
-                   "recipes": len(order), "limit": args.limit})
-    print(f"Approved fixes: {len(chosen)} in {len(by_recipe)} recipes; this run: {len(order)} recipes")
+                   "already_applied": len(already), "recipes": len(order), "limit": args.limit,
+                   "delay_seconds": delay})
+    print(f"Approved fixes: {len(chosen)} in {len(by_recipe)} recipes; already applied: {len(already)}; "
+          f"this run: {len(order)} recipes")
     if not order:
         log(log_path, {"run_id": run_id, "action": "apply_end", "applied": 0})
         return 0
@@ -653,11 +668,6 @@ def cmd_apply(args, client=None) -> int:
             live = client.get_recipe(uid)
             if not live:
                 raise Refused("recipe not found")
-            if uid in done and all(live.get(k) == v for k, v in changes.items()) \
-                    and not snapshot_drift({**live, **{k: snap.get(k) for k in changes}}, snap):
-                log(log_path, {**base, "action": "skip_already_applied"})
-                print(f"  already applied: {snap.get('name')}")
-                continue
             drift = snapshot_drift(live, snap)
             if drift:
                 raise Refused(f"live recipe differs from the snapshot in: {', '.join(drift)}")
@@ -674,20 +684,23 @@ def cmd_apply(args, client=None) -> int:
         log(log_path, {**base, "action": "applied", "fields": result["fields"],
                        "rollback_entry": result["entry_id"]})
         print(f"  applied {len(ids)} fix(es) to {snap.get('name')}: {', '.join(result['fields'])}")
+        if delay and applied < len(order):
+            time.sleep(delay)
     log(log_path, {"run_id": run_id, "action": "apply_end", "applied": applied})
     print(f"Done: {applied} recipes changed. Rollback file: {rollback_path}")
     return 0
 
 
-def _applied_before(log_path: Path) -> set[str]:
-    done: set[str] = set()
+def _applied_before(log_path: Path) -> dict[str, set[str]]:
+    """Recipe UID -> fix IDs applied to it and not rolled back, from tidy-log.jsonl."""
+    done: dict[str, set[str]] = {}
     if Path(log_path).exists():
         for line in Path(log_path).read_text(encoding="utf-8").splitlines():
             event = json.loads(line)
             if event.get("action") == "applied":
-                done.add(event["recipe_uid"])
+                done.setdefault(event["recipe_uid"], set()).update(event.get("fix_ids") or [])
             elif event.get("action") == "rolled_back":
-                done.discard(event["recipe_uid"])
+                done.pop(event["recipe_uid"], None)
     return done
 
 
@@ -947,7 +960,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--apply", action="store_true",
                    help="write approved fixes (or, with --rollback, the restores) to Paprika")
     p.add_argument("--rollback", action="store_true", help="restore recipes from rollback.jsonl")
-    p.add_argument("--limit", type=int, default=0, help="with --apply: at most this many recipes")
+    p.add_argument("--limit", type=int, default=0,
+                   help="with --apply: write at most this many recipes (already applied ones don't count)")
+    p.add_argument("--delay", type=float, default=0, help="with --apply: seconds to wait between writes")
     p.add_argument("--uid", help="with --rollback: only this recipe")
     p.add_argument("--audit-dir", default=str(AUDIT_DIR))
     p.add_argument("--snapshot", default=str(SNAPSHOT_PATH))
