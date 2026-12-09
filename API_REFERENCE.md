@@ -43,6 +43,7 @@ to the underlying API.
 
 **Writes (limited):**
 - `create_recipe(name, ingredients?, directions?, description?, notes?, servings?, prep_time?, cook_time?, categories?, cookbook_uid?, source?, source_url?, total_time?)`. `total_time` is saved as given; when blank and both `prep_time` and `cook_time` are plain durations ("15 mins", "1 hr 10 min"), it is saved as their sum ("1 hr 25 min"). Ranges and other free text leave it blank.
+  - `image_url` (local server only) gives the new recipe a main photo. Rules: `https` on the default port only, no credentials in the URL; local paths, `file:`, `data:` and other schemes are refused. The host must resolve only to public addresses (private, loopback, link-local, CGNAT, multicast and reserved ranges, including IPv4 inside IPv6, are refused); the connection is pinned to the checked address with TLS verified for the host name, and each of at most 4 redirects is checked again. JPEG, PNG or WebP only, judged from the file's first bytes; at most 15 MB and 20 s. Conversion uses macOS's built-in `sips` (no extra packages): a JPEG of at most 2048 px for the gallery and a 280 px centre-cropped square thumbnail (see "Upload Recipe Photo"). The recipe is posted first; the photo is then attached to it. If the photo is refused or Paprika rejects it, the recipe stays saved and the result has `photo: {status: "skipped", reason}`; on success `photo: {status: "added", source_format}`. There is no tool for changing an existing recipe's photo.
   - Creates a full recipe record with defaults for omitted fields and returns its UID and submitted record. Ingredients and directions are newline-separated strings. Omit `cookbook_uid` for the default cookbook.
 - `update_recipe(uid, changes)`
   - Fetches the current full recipe, applies only editable fields in `changes`, generates a new hash, and posts the full record. Identity, hash, creation time and photo metadata cannot be overwritten through `changes`; omitted fields stay as they were. `in_trash: true` soft-deletes a recipe.
@@ -772,6 +773,27 @@ data: <gzip-compressed JSON recipe object>
    Preserve `cookbook_uid` when updating a Paprika 4 recipe so its cookbook assignment is retained.
 5. Update the `hash` field whenever recipe content changes (any 64-char hex string works)
 6. Do **NOT** use the bulk endpoint (`POST /v2/sync/recipes/`) for creating recipes — it returns 500 errors. Use the individual `/sync/recipe/{uid}/` endpoint instead
+
+#### Upload Recipe Photo
+How the Paprika app stores a recipe's main photo (used by `create_recipe(image_url=...)`); both writes are needed for the app to show the gallery badge and open the full image:
+
+1. **Gallery photo** (full size):
+   ```http
+   POST /v2/sync/photo/{photo_uid}/
+   Content-Type: multipart/form-data
+
+   data: <gzip JSON {uid, filename: "<photo_uid>.jpg", recipe_uid, order_flag: 0, name: "1", hash}>
+   photo_upload: <JPEG bytes>
+   ```
+   `hash` is the uppercase hex SHA-256 of the JPEG.
+2. **Recipe thumbnail**: the full recipe record again, with a new `hash`, `photo` set to a new `<UPPERCASE-UUID4>.jpg`, `photo_hash` the uppercase SHA-256 of a 280x280 JPEG, and `photo_large` the gallery photo's `filename`:
+   ```http
+   POST /v2/sync/recipe/{uid}/
+   Content-Type: multipart/form-data
+
+   data: <gzip JSON recipe>
+   photo_upload: <280x280 JPEG bytes>
+   ```
 
 #### Delete Recipe (Soft Delete Only)
 **Method:** Set `in_trash: true` on the recipe object and POST the update.

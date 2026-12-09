@@ -112,19 +112,26 @@ def create_recipe(
     description: str = "", notes: str = "", servings: str = "",
     prep_time: str = "", cook_time: str = "", categories: list[str] | None = None,
     cookbook_uid: str | None = None, source: str = "", source_url: str = "",
-    total_time: str = "",
+    total_time: str = "", image_url: str = "",
 ) -> dict:
     """Create a recipe. Use list_cookbooks for an optional cookbook_uid.
 
     Ingredients and directions are newline-separated text. Omit cookbook_uid
     for the default cookbook. total_time is optional: when blank it is saved
     as prep + cook if both are plain durations ("15 mins", "1 hr 10 min").
+
+    image_url is optional: a public https link to the recipe's main photo
+    (JPEG, PNG or WebP, at most 15 MB). Local paths, file:, data: and private
+    or local addresses are refused. The recipe is saved even when the photo
+    is refused or fails; then the result's photo.status is "skipped" with a
+    reason, so say the photo was skipped.
+
     Returns the complete saved recipe and its UID.
     """
     return _client().create_recipe(
         name, ingredients, directions, description, notes, servings,
         prep_time, cook_time, categories, cookbook_uid, source, source_url,
-        total_time,
+        total_time, image_url=image_url or None,
     )
 
 

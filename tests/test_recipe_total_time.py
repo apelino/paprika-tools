@@ -155,10 +155,12 @@ class ToolSignatureTests(unittest.TestCase):
         for module in (server, remote):
             fn = getattr(module.create_recipe, "fn", module.create_recipe)
             params = list(inspect.signature(fn).parameters)
+            # Only the local server fetches photos (image_url); the hosted one does not.
+            photo = ["image_url"] if module is server else []
             self.assertEqual(params, [
                 "name", "ingredients", "directions", "description", "notes", "servings",
                 "prep_time", "cook_time", "categories", "cookbook_uid", "source",
-                "source_url", "total_time",
+                "source_url", "total_time", *photo,
             ], module.__name__)
 
 

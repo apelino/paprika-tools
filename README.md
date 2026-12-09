@@ -139,7 +139,7 @@ $HOME/.local/bin/paprika-mcp --help
 | `list_recipes` | List all recipes as lightweight `{uid, hash}` pairs |
 | `list_cookbook_recipes(cookbook_uid, category?, name_query?, ...)` | Browse indexed recipe summaries in a cookbook |
 | `get_recipe(uid)` | Get full recipe details by UID |
-| `create_recipe(name, ingredients?, directions?, ...)` | Create a recipe with optional cookbook UID, categories, times, source and notes |
+| `create_recipe(name, ingredients?, directions?, ..., image_url?)` | Create a recipe with optional cookbook UID, categories, times, source, notes and a main photo from a public https image URL (JPEG/PNG/WebP; the recipe is still saved if the photo is skipped) |
 | `update_recipe(uid, changes)` | Edit selected fields while retaining the rest of the recipe |
 | `list_cookbooks` | List cookbooks with UIDs and default status |
 | `create_cookbook(name, order_flag?)` | Create a non-default cookbook |

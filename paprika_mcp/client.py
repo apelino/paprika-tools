@@ -10,6 +10,7 @@ from typing import Optional
 
 import httpx
 
+from .photo_import import PhotoRefused, RecipePhoto, load_recipe_photo
 from .recipe_times import total_from_prep_cook
 
 BASE_URL = "https://www.paprikaapp.com/api"
@@ -196,23 +197,93 @@ class PaprikaClient:
         description: str = "", notes: str = "", servings: str = "",
         prep_time: str = "", cook_time: str = "", categories: list[str] | None = None,
         cookbook_uid: str | None = None, source: str = "", source_url: str = "",
-        total_time: str = "",
+        total_time: str = "", image_url: str | None = None,
     ) -> dict:
         """Create a complete recipe record using Paprika's individual sync endpoint.
 
         ``total_time`` is saved as given; when it is blank and both prep and
         cook time are plain durations, it is saved as their sum.
+
+        ``image_url`` (optional) is fetched and checked before anything is
+        sent (see ``photo_import``). The recipe is saved first either way; the
+        photo is then attached to that new recipe only. If the photo is
+        refused or fails, the recipe stays saved and the result's ``photo``
+        says ``skipped`` with the reason.
         """
         recipe = build_recipe_payload(
             name, ingredients, directions, description, notes, servings,
             prep_time, cook_time, categories, cookbook_uid, source, source_url,
             total_time,
         )
+        photo: RecipePhoto | None = None
+        photo_status: dict | None = None
+        if image_url is not None and str(image_url).strip():
+            try:
+                photo = load_recipe_photo(image_url)
+            except PhotoRefused as exc:
+                photo_status = {"status": "skipped", "reason": str(exc)}
+            except Exception as exc:  # never let a photo problem block the recipe
+                photo_status = {"status": "skipped", "reason": f"photo failed ({type(exc).__name__})"}
+
         uid = recipe["uid"]
         response = self._post_gzip_object(f"/v2/sync/recipe/{uid}/", recipe)
         if response.get("result") is not True:
             raise RuntimeError(f"Paprika did not accept recipe creation: {response!r}")
-        return {"result": True, "recipe": recipe}
+        result = {"result": True, "recipe": recipe}
+
+        if photo is not None:
+            try:
+                recipe = self._attach_new_recipe_photo(recipe, photo)
+                result["recipe"] = recipe
+                photo_status = {"status": "added", "source_format": photo.source_kind}
+            except Exception as exc:
+                photo_status = {"status": "skipped",
+                                "reason": f"Paprika did not accept the photo ({type(exc).__name__}: {exc})"[:300]}
+        if photo_status is not None:
+            result["photo"] = photo_status
+        return result
+
+    def _attach_new_recipe_photo(self, recipe: dict, photo: RecipePhoto) -> dict:
+        """Give a recipe this call just created its photo, the way the Paprika app stores one.
+
+        Two writes: the full JPEG as the recipe's first gallery photo
+        (``/v2/sync/photo/{photo_uid}/``), then the same recipe record again
+        with a square thumbnail as ``photo`` and ``photo_large`` naming the
+        gallery file. Only ever called from ``create_recipe`` for the record
+        it just posted; it is not an update path for existing recipes.
+        """
+        uid = recipe["uid"]
+        photo_uid = str(uuid.uuid4()).upper()
+        gallery = {
+            "uid": photo_uid, "filename": f"{photo_uid}.jpg", "recipe_uid": uid,
+            "order_flag": 0, "name": "1",
+            "hash": hashlib.sha256(photo.full_jpeg).hexdigest().upper(),
+        }
+        response = self._request(
+            "POST", f"/v2/sync/photo/{photo_uid}/", timeout=60,
+            files={"data": ("data", gzip.compress(json.dumps(gallery).encode("utf-8"))),
+                   "photo_upload": (gallery["filename"], photo.full_jpeg, "image/jpeg")},
+        )
+        if response.get("result") is not True:
+            raise RuntimeError(f"gallery photo rejected: {response!r}")
+
+        thumb_name = f"{str(uuid.uuid4()).upper()}.jpg"
+        updated = {
+            **recipe,
+            "photo": thumb_name,
+            "photo_hash": hashlib.sha256(photo.thumb_jpeg).hexdigest().upper(),
+            "photo_large": gallery["filename"],
+            "hash": hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
+        }
+        updated.pop("photo_url", None)
+        response = self._request(
+            "POST", f"/v2/sync/recipe/{uid}/", timeout=60,
+            files={"data": ("data", gzip.compress(json.dumps(updated).encode("utf-8"))),
+                   "photo_upload": (thumb_name, photo.thumb_jpeg, "image/jpeg")},
+        )
+        if response.get("result") is not True:
+            raise RuntimeError(f"recipe thumbnail rejected (gallery photo {photo_uid} was stored): {response!r}")
+        return updated
 
     def update_recipe(self, uid: str, changes: dict) -> dict:
         """Patch editable fields while preserving the full existing recipe record."""
